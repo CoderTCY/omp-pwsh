@@ -1,0 +1,8 @@
+{
+  "name": "omp-pwsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent PowerShell 7 tool for oh-my-pi (omp) with background jobs and live output",
+  "pi": { "extensions": ["./pwsh.ts"] }
+}
