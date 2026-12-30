@@ -106,8 +106,12 @@ while ($null -ne ($__ompLine = [Console]::ReadLine())) {
     [Console]::Out.Write($__ompRequest.marker + $__ompCode + [char]31)
 }`;
 
+// A descendant may inherit stdout/stderr and keep them open after pwsh exits.
+const EXIT_DRAIN_MS = 200;
+
 class Shell {
 	private readonly child;
+	private interrupt?: () => void;
 	closed = false;
 	busy = false;
 
@@ -116,15 +120,27 @@ class Shell {
 			cwd, windowsHide: true, detached: process.platform !== "win32",
 			env: { ...process.env, PI_SESSION_ID: sessionId, PI_SESSION_FILE: sessionFile },
 		});
-		this.child.once("exit", () => { this.closed = true; });
+		this.child.once("exit", () => {
+			this.closed = true;
+			if (!this.busy) this.releasePipes();
+		});
 		this.child.stdout.setEncoding("utf8");
 		this.child.stderr.setEncoding("utf8");
 	}
 
+	private releasePipes() {
+		this.child.stdin.destroy();
+		this.child.stdout.destroy();
+		this.child.stderr.destroy();
+	}
+
 	stop = () => {
 		const { child } = this;
-		if (this.closed || !child.pid) return;
+		this.interrupt?.();
+		if (this.closed) return;
 		this.closed = true;
+		this.releasePipes();
+		if (!child.pid) return;
 		if (process.platform === "win32") {
 			execFile("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, error => {
 				if (error) child.kill();
@@ -135,6 +151,7 @@ class Shell {
 	};
 
 	async run(id: string, command: string, seconds: number, signal?: AbortSignal, progress?: (text: string) => void) {
+		signal?.throwIfAborted();
 		const { child, stop, cwd } = this;
 		this.busy = true;
 		const marker = `\x1e${crypto.randomUUID()}:`;
@@ -142,8 +159,16 @@ class Shell {
 		let truncated = false;
 		let lastUpdate = 0;
 		let timedOut = false;
-		const timer = seconds ? setTimeout(() => { timedOut = true; stop(); }, seconds * 1000) : undefined;
 		const { promise, resolve, reject } = Promise.withResolvers<number>();
+		// Cancellation, session reset and timeout must not depend on taskkill or pipe EOF.
+		this.interrupt = () => resolve(1);
+		const timer = seconds ? setTimeout(() => { timedOut = true; stop(); }, seconds * 1000) : undefined;
+		let drain: NodeJS.Timeout | undefined;
+		function onExit(code: number | null) {
+			clearTimeout(timer);
+			// Prefer close so buffered output is preserved, but bound the wait for inherited handles.
+			drain = setTimeout(() => resolve(code ?? 1), EXIT_DRAIN_MS);
+		}
 		function data(chunk: string) {
 			output += chunk;
 			if (output.endsWith("\x1f")) {
@@ -164,12 +189,13 @@ class Shell {
 			}
 		}
 		function fail(error: Error) {
-			stop();
 			reject(error);
+			stop();
 		}
 		function onClose(code: number | null) { resolve(code ?? 1); }
 		child.stdout.on("data", data);
 		child.stderr.on("data", data);
+		child.once("exit", onExit);
 		child.once("close", onClose);
 		child.once("error", fail);
 		child.stdin.once("error", fail);
@@ -185,6 +211,9 @@ class Shell {
 			return { text, exitCode, timedOut };
 		} finally {
 			clearTimeout(timer);
+			clearTimeout(drain);
+			this.interrupt = undefined;
+			child.off("exit", onExit);
 			child.stdout.off("data", data);
 			child.stderr.off("data", data);
 			child.off("close", onClose);
@@ -192,6 +221,7 @@ class Shell {
 			child.stdin.off("error", fail);
 			signal?.removeEventListener("abort", stop);
 			this.busy = false;
+			if (this.closed) this.releasePipes();
 		}
 	}
 }
